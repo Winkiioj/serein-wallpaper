@@ -1,0 +1,13 @@
+/.local/
+/target/
+/dist/
+/data/
+/docs/validation-*.md
+/docs/compatibility-v5.md
+/docs/performance-v4.*
+/docs/performance.csv
+/docs/performance.md
+/docs/workshop.png
+/docs/preview.png
+/docs/web.png
+*.pdb
