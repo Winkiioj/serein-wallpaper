@@ -15,6 +15,7 @@ use windows::{
 
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const APP: PCWSTR = w!("SereinWallpaper");
+const NVIDIA_WIDGET: PCWSTR = w!("CEF-OSC-WIDGET");
 
 pub fn reg_string(key: PCWSTR, name: PCWSTR) -> Option<String> {
     let mut buf = [0u16; 4096];
@@ -188,33 +189,116 @@ fn crop(data: &[u8], w: usize, h: usize, limit: usize) -> Option<cpui::Bitmap> {
     cpui::Bitmap::from_rgba(dw as u32, dh as u32, out)
 }
 
-/// Detect occlusion in physical desktop coordinates. Keep rendering when the
-/// covering windows leave any of a display's usable desktop exposed.
-pub fn covered_displays(displays: &[crate::display::Display]) -> Vec<bool> {
+#[derive(Clone, Copy, Default)]
+pub struct DesktopOcclusion {
+    pub covered: bool,
+    pub nvidia_overlay: bool,
+}
+
+fn class_name(hwnd: HWND, buffer: &mut [u16]) -> &[u16] {
+    let len = unsafe { GetClassNameW(hwnd, buffer) } as usize;
+    &buffer[..len]
+}
+
+pub fn nvidia_overlay_class(hwnd: HWND) -> bool {
+    unsafe { class_name(hwnd, &mut [0; 32]) == NVIDIA_WIDGET.as_wide() }
+}
+
+pub fn nvidia_overlay_running() -> bool {
+    let mut after = None;
+    // NVIDIA keeps a widget window around even when the overlay is closed.
+    while let Ok(hwnd) = unsafe { FindWindowExW(None, after, NVIDIA_WIDGET, None) } {
+        if nvidia_overlay_process(hwnd) {
+            return true;
+        }
+        after = Some(hwnd);
+    }
+    false
+}
+
+fn nvidia_overlay_process(hwnd: HWND) -> bool {
+    use windows::{
+        Win32::System::Threading::{
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        },
+        core::PWSTR,
+    };
+
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buffer = [0u16; 512];
+        let mut len = buffer.len() as u32;
+        let got = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(process);
+        if got.is_err() {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buffer[..len as usize]);
+        let path = Path::new(&path);
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("NVIDIA Overlay.exe")
+                    || name.eq_ignore_ascii_case("NVIDIA Share.exe")
+            })
+            && path
+                .components()
+                .any(|part| part.as_os_str().eq_ignore_ascii_case("NVIDIA Corporation"))
+    }
+}
+
+/// An active NVIDIA widget can leave a thin strip of the desktop uncovered and
+/// still hold input across the screen. Track it independently of opaque windows.
+pub fn desktop_occlusion(
+    displays: &[crate::display::Display],
+    check_coverage: bool,
+) -> Vec<DesktopOcclusion> {
     use windows::Win32::Graphics::Dwm::{
         DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
     };
+
+    struct Windows {
+        check_coverage: bool,
+        foreground: HWND,
+        opaque: Vec<RECT>,
+        overlays: Vec<RECT>,
+    }
 
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> windows::core::BOOL {
         unsafe {
             if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
                 return true.into();
             }
+            let windows = &mut *(data.0 as *mut Windows);
             let style = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
-            if (style & (WS_EX_LAYERED | WS_EX_TRANSPARENT)).0 != 0 {
-                return true.into();
-            }
-            let mut class = [0u16; 64];
-            let len = GetClassNameW(hwnd, &mut class) as usize;
-            if len == 0
-                || [
-                    w!("WorkerW"),
-                    w!("Progman"),
-                    w!("Shell_TrayWnd"),
-                    w!("Shell_SecondaryTrayWnd"),
-                ]
-                .iter()
-                .any(|name| class[..len] == *name.as_wide())
+            let mut buffer = [0u16; 64];
+            let class = class_name(hwnd, &mut buffer);
+            let overlay = class == NVIDIA_WIDGET.as_wide()
+                && ((style & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)).0 == 0
+                    || hwnd == windows.foreground)
+                && nvidia_overlay_process(hwnd);
+            if !overlay
+                && (!windows.check_coverage
+                    || (style & (WS_EX_LAYERED | WS_EX_TRANSPARENT)).0 != 0
+                    || class.is_empty()
+                    || [
+                        w!("WorkerW"),
+                        w!("Progman"),
+                        w!("Shell_TrayWnd"),
+                        w!("Shell_SecondaryTrayWnd"),
+                    ]
+                    .iter()
+                    .any(|name| class == name.as_wide()))
             {
                 return true.into();
             }
@@ -239,38 +323,57 @@ pub fn covered_displays(displays: &[crate::display::Display]) -> Vec<bool> {
                 )
                 .is_ok()
             {
-                let mut region = RECT::default();
-                if GetWindowRgnBox(hwnd, &mut region) == GDI_REGION_TYPE(0) {
-                    let windows = &mut *(data.0 as *mut Vec<RECT>);
-                    windows.push(rect);
+                if overlay {
+                    windows.overlays.push(rect);
+                } else {
+                    let mut region = RECT::default();
+                    if GetWindowRgnBox(hwnd, &mut region) == GDI_REGION_TYPE(0) {
+                        windows.opaque.push(rect);
+                    }
                 }
             }
             true.into()
         }
     }
 
-    let mut windows = Vec::<RECT>::new();
+    let mut windows = Windows {
+        check_coverage,
+        foreground: unsafe { GetForegroundWindow() },
+        opaque: Vec::new(),
+        overlays: Vec::new(),
+    };
     unsafe {
         let _ = EnumWindows(Some(collect), LPARAM((&raw mut windows) as isize));
     }
     displays
         .iter()
-        .map(|display| {
-            let mut info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let work = unsafe {
-                let monitor = MonitorFromRect(&display.area, MONITOR_DEFAULTTONULL);
-                if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                    info.rcWork
-                } else {
-                    display.area
-                }
-            };
-            covered(work, &windows)
+        .map(|display| DesktopOcclusion {
+            covered: check_coverage && covered(work_area(display.area), &windows.opaque),
+            nvidia_overlay: windows
+                .overlays
+                .iter()
+                .any(|&rect| intersects(display.area, rect)),
         })
         .collect()
+}
+
+fn work_area(area: RECT) -> RECT {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let monitor = MonitorFromRect(&area, MONITOR_DEFAULTTONULL);
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            info.rcWork
+        } else {
+            area
+        }
+    }
+}
+
+fn intersects(a: RECT, b: RECT) -> bool {
+    a.left.max(b.left) < a.right.min(b.right) && a.top.max(b.top) < a.bottom.min(b.bottom)
 }
 
 fn covered(area: RECT, windows: &[RECT]) -> bool {
@@ -345,6 +448,9 @@ fn occlusion_is_independent_per_display() {
     assert!(!covered(left, &[first, rect(-799, 0, 0, 900)]));
     assert!(!covered(left, &[rect(-1600, 0, 0, 899)]));
     assert!(covered(left, &[rect(-1800, -100, 100, 1000)]));
+    let overlay = rect(0, 0, 1599, 900);
+    assert!(!covered(right, &[overlay]));
+    assert!(intersects(right, overlay) && !intersects(left, overlay));
 }
 
 /// Read media dimensions without decoding pixels or starting playback.

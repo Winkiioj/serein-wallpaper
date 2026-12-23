@@ -1,7 +1,7 @@
 pub mod proxy;
 use crate::Result;
 use crate::display::Display;
-use std::path::Path;
+use std::{cell::Cell, path::Path};
 use windows::{
     Win32::{Foundation::*, Media::MediaFoundation::*, UI::WindowsAndMessaging::*},
     core::{BOOL, HSTRING, implement, w},
@@ -54,6 +54,9 @@ pub struct Host {
     pub display: Display,
     origin: POINT,
     after: HWND,
+    shown: Cell<bool>,
+    overlay_hidden: Cell<bool>,
+    window_width: i32,
     pub width: i32,
     pub height: i32,
 }
@@ -112,18 +115,52 @@ fn desktop() -> Result<(HWND, HWND)> {
 
 impl Host {
     pub fn show(&self) -> Result<()> {
+        if !self.overlay_hidden.get() {
+            self.position()?;
+        }
+        self.shown.set(true);
+        Ok(())
+    }
+
+    fn position(&self) -> Result<()> {
         unsafe {
             SetWindowPos(
                 self.hwnd,
                 Some(self.after),
                 self.origin.x,
                 self.origin.y,
-                self.width,
+                self.window_width,
                 self.height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )?;
         }
         Ok(())
+    }
+
+    // Remember a renderer's show request even when it finishes loading behind the overlay.
+    pub fn set_overlay_hidden(&self, hidden: bool) -> Result<bool> {
+        if hidden == self.overlay_hidden.get() {
+            return Ok(false);
+        }
+        if self.shown.get() {
+            if hidden {
+                unsafe {
+                    SetWindowPos(
+                        self.hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_HIDEWINDOW,
+                    )?;
+                }
+            } else {
+                self.position()?;
+            }
+        }
+        self.overlay_hidden.set(hidden);
+        Ok(!hidden && self.shown.get())
     }
     pub fn alive(&self) -> bool {
         unsafe {
@@ -167,6 +204,9 @@ impl Host {
                 hwnd,
                 parent,
                 after: HWND_TOP,
+                shown: Cell::new(false),
+                overlay_hidden: Cell::new(false),
+                window_width: width,
                 display,
                 origin,
                 width,
@@ -175,8 +215,17 @@ impl Host {
         }
     }
     pub fn create_on(display: Display) -> Result<Self> {
+        Self::create_desktop(display, crate::win::nvidia_overlay_running())
+    }
+
+    fn create_desktop(display: Display, nvidia_overlay: bool) -> Result<Self> {
+        use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
+
         let (parent, after) = desktop()?;
         let [width, height] = display.size();
+        // An exact monitor-sized HWND triggers NVIDIA's fullscreen detection.
+        // Clip the extra column so the wallpaper still fills only its own display.
+        let window_width = width + i32::from(nvidia_overlay);
         unsafe {
             let mut points = [POINT {
                 x: display.area.left,
@@ -195,7 +244,7 @@ impl Host {
                 WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                 origin.x,
                 origin.y,
-                width,
+                window_width,
                 height,
                 Some(parent),
                 None,
@@ -206,6 +255,9 @@ impl Host {
                 hwnd,
                 parent,
                 after,
+                shown: Cell::new(false),
+                overlay_hidden: Cell::new(false),
+                window_width,
                 display,
                 origin,
                 width,
@@ -214,8 +266,22 @@ impl Host {
             if after != HWND_TOP {
                 SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
             }
+            if nvidia_overlay {
+                let region = CreateRectRgn(0, 0, width, height);
+                if region.is_invalid() {
+                    return Err("无法创建壁纸裁剪区域。".into());
+                }
+                if SetWindowRgn(hwnd, Some(region), true) == 0 {
+                    let _ = DeleteObject(region.into());
+                    return Err("无法设置壁纸窗口的显示边界。".into());
+                }
+            }
             Ok(host)
         }
+    }
+
+    pub fn matches_nvidia_overlay(&self, running: bool) -> bool {
+        (self.window_width > self.width) == running
     }
 }
 
@@ -388,6 +454,14 @@ impl Video {
         }
         Ok(())
     }
+    pub fn set_overlay_hidden(&self, hidden: bool) -> Result<()> {
+        if self.host.set_overlay_hidden(hidden)? && self.ready {
+            unsafe {
+                let _ = self.player.UpdateVideo();
+            }
+        }
+        Ok(())
+    }
     pub fn pause(&mut self, on: bool) -> Result<()> {
         if self.ready && on != self.paused {
             unsafe {
@@ -416,6 +490,47 @@ impl Drop for Video {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_retains_a_pending_or_visible_surface() -> Result<()> {
+        unsafe {
+            let parent = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("Static"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            let host = Host::create_preview(
+                parent,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 100,
+                    bottom: 100,
+                },
+            )?;
+            let shown = || GetWindowLongW(host.hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
+            assert!(!host.set_overlay_hidden(true)?);
+            host.show()?;
+            assert!(!shown());
+            assert!(host.set_overlay_hidden(false)? && shown());
+            assert!(!host.set_overlay_hidden(false)? && shown());
+            assert!(!host.set_overlay_hidden(true)? && !shown() && host.alive());
+            assert!(host.set_overlay_hidden(false)? && shown());
+            drop(host);
+            DestroyWindow(parent)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn cover_is_centered() {
         let tall = cover(1080., 1920., 16. / 9.);
@@ -489,8 +604,9 @@ mod tests {
 #[test]
 #[ignore = "requires the Windows interactive Explorer desktop"]
 fn hosts_align_in_screen_coordinates() -> Result<()> {
-    use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    use windows::Win32::{
+        Graphics::Gdi::{GDI_REGION_TYPE, GetWindowRgnBox, SIMPLEREGION},
+        UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
     };
 
     // Match the wallpaper agent's physical coordinates on scaled displays.
@@ -502,14 +618,36 @@ fn hosts_align_in_screen_coordinates() -> Result<()> {
     let middle = left.area.left + left.size()[0] / 2;
     left.area.right = middle;
     right.area.left = middle;
-    for display in [left, right] {
-        let host = Host::create_on(display)?;
-        let mut actual = RECT::default();
-        unsafe {
-            GetWindowRect(host.hwnd, &mut actual)?;
+    for nvidia_overlay in [false, true] {
+        for display in [left, right] {
+            let host = Host::create_desktop(display, nvidia_overlay)?;
+            let [width, height] = display.size();
+            assert_eq!([host.width, host.height], [width, height]);
+
+            let mut expected = display.area;
+            expected.right += i32::from(nvidia_overlay);
+            let mut actual = RECT::default();
+            let mut clip = RECT::default();
+            let region = unsafe {
+                GetWindowRect(host.hwnd, &mut actual)?;
+                GetWindowRgnBox(host.hwnd, &mut clip)
+            };
+            assert_eq!(actual, expected);
+            if nvidia_overlay {
+                assert_eq!(region, SIMPLEREGION);
+                assert_eq!(
+                    clip,
+                    RECT {
+                        right: width,
+                        bottom: height,
+                        ..Default::default()
+                    }
+                );
+            } else {
+                assert_eq!(region, GDI_REGION_TYPE(0));
+            }
+            assert!(host.alive());
         }
-        assert_eq!(actual, display.area);
-        assert!(host.alive());
     }
     Ok(())
 }

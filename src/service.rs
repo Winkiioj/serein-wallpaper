@@ -183,6 +183,7 @@ struct Agent {
     displays: Vec<Display>,
     web_idle: Option<Instant>,
     frame_period: u32,
+    nvidia_overlay_open: bool,
     generation: usize,
     locked: bool,
     screen_off: bool,
@@ -201,6 +202,7 @@ impl Agent {
             displays: Vec::new(),
             web_idle: None,
             frame_period: 0,
+            nvidia_overlay_open: false,
             generation: 0,
             locked: false,
             screen_off: false,
@@ -279,6 +281,7 @@ impl Agent {
         self.state.covered_displays = 0;
         self.web_idle = None;
         self.frame_period = 0;
+        self.nvidia_overlay_open = false;
         self.state.note.clear();
         self.state.current = None;
         self.state.suspended = false;
@@ -387,27 +390,41 @@ impl Agent {
         if !self.state.dynamic() {
             return Ok(());
         }
-        let covered = if self.screen_off || self.locked {
-            vec![true; self.displays.len()]
-        } else if self.state.auto
-            && (self.scene.is_empty() || self.scene.iter().any(Scene::needs_updates))
-        {
-            win::covered_displays(&self.displays)
+        let occlusion = if self.screen_off || self.locked {
+            vec![
+                win::DesktopOcclusion {
+                    covered: true,
+                    nvidia_overlay: false
+                };
+                self.displays.len()
+            ]
         } else {
-            vec![false; self.displays.len()]
+            let check_coverage = self.state.auto
+                && (self.scene.is_empty() || self.scene.iter().any(Scene::needs_updates));
+            win::desktop_occlusion(&self.displays, check_coverage)
         };
-        self.state.covered_displays = covered.iter().filter(|&&hidden| hidden).count();
-        self.state.suspended = !covered.is_empty() && self.state.covered_displays == covered.len();
-        self.web_memory_policy(self.state.suspended, Instant::now())?;
+        self.nvidia_overlay_open = occlusion.iter().any(|screen| screen.nvidia_overlay);
+        self.state.covered_displays = occlusion
+            .iter()
+            .filter(|screen| screen.covered || screen.nvidia_overlay)
+            .count();
+        self.state.suspended =
+            !occlusion.is_empty() && self.state.covered_displays == occlusion.len();
+        let all_covered = !occlusion.is_empty() && occlusion.iter().all(|screen| screen.covered);
+        self.web_memory_policy(all_covered, Instant::now())?;
         let manual = self.state.manual;
-        for (video, &hidden) in self.video.iter_mut().zip(&covered) {
-            video.pause(manual || hidden)?;
+        for (video, screen) in self.video.iter_mut().zip(&occlusion) {
+            video.set_overlay_hidden(screen.nvidia_overlay)?;
+            video.pause(manual || screen.covered || screen.nvidia_overlay)?;
         }
-        for (web, &hidden) in self.web.iter_mut().zip(&covered) {
+        for (web, screen) in self.web.iter_mut().zip(&occlusion) {
+            web.host.set_overlay_hidden(screen.nvidia_overlay)?;
+            let hidden = screen.covered || screen.nvidia_overlay;
             web.pause(manual || hidden, hidden)?;
         }
-        for (scene, &hidden) in self.scene.iter_mut().zip(&covered) {
-            scene.pause(manual || hidden);
+        for (scene, screen) in self.scene.iter_mut().zip(&occlusion) {
+            scene.set_overlay_hidden(screen.nvidia_overlay)?;
+            scene.pause(manual || screen.covered || screen.nvidia_overlay);
         }
         self.scene_timer();
         Ok(())
@@ -717,15 +734,26 @@ impl Agent {
                     return Err("网页加载超时。".into());
                 }
                 let released = self.web_released();
+                let nvidia_running = win::nvidia_overlay_running();
                 let live = match self.state.current.as_ref().map(|item| item.kind) {
                     Some(Kind::Video) => {
-                        !self.video.is_empty() && self.video.iter().all(Video::alive)
+                        !self.video.is_empty()
+                            && self.video.iter().all(|video| {
+                                video.alive() && video.host.matches_nvidia_overlay(nvidia_running)
+                            })
                     }
                     Some(Kind::Scene) => {
-                        !self.scene.is_empty() && self.scene.iter().all(|scene| scene.host.alive())
+                        !self.scene.is_empty()
+                            && self.scene.iter().all(|scene| {
+                                scene.host.alive()
+                                    && scene.host.matches_nvidia_overlay(nvidia_running)
+                            })
                     }
                     Some(Kind::Web) => {
-                        !self.web.is_empty() && self.web.iter().all(|web| web.host.alive())
+                        !self.web.is_empty()
+                            && self.web.iter().all(|web| {
+                                web.host.alive() && web.host.matches_nvidia_overlay(nvidia_running)
+                            })
                     }
                     _ => false,
                 };
@@ -797,8 +825,8 @@ unsafe extern "system" fn window_event(
     INSTANCE.with(|slot| {
         if let Ok(agent) = slot.try_borrow()
             && let Some(agent) = agent.as_ref()
-            && agent.state.auto
             && agent.state.dynamic()
+            && (agent.state.auto || agent.nvidia_overlay_open || win::nvidia_overlay_class(hwnd))
         {
             unsafe {
                 SetTimer(Some(agent.hwnd), OCCLUSION_SETTLE, 100, None);

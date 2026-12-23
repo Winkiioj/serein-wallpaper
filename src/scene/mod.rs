@@ -586,6 +586,14 @@ impl Scene {
         self.render();
         self.gpu.present()
     }
+    pub fn set_overlay_hidden(&self, hidden: bool) -> Result<()> {
+        if self.host.set_overlay_hidden(hidden)? {
+            // A manually paused scene still needs its last frame when uncovered.
+            self.render();
+            self.gpu.present()?;
+        }
+        Ok(())
+    }
     fn viewport_zoom(aspect: f32, scale: f32, fit: bool) -> [f32; 2] {
         if fit {
             [aspect.min(1.) * scale, aspect.recip().min(1.) * scale]
